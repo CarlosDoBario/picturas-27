@@ -38,9 +38,18 @@ PictuRAS is a web-based image and video editing platform that combines tradition
 
 ### Video Editing
 
-- **Upload and playback**: MP4, MOV and WebM videos, validated on upload (container, codec,
-  duration, size, resolution) with per-plan limits — free 60 s / 100 MB, premium 600 s / 1 GB
+- **Upload and playback**: MP4, MOV, WebM, AVI and MKV videos, validated on upload (container,
+  codec, duration, size, resolution) with per-plan limits — free 60 s / 100 MB, premium 600 s / 1 GB
 - **Video-only tools**: `trim` (start/end in seconds) and `speed` (factor 0.25–5)
+- **Format conversion (`convert`)**: convert videos between MP4, MOV, AVI, WebM and MKV with
+  validated codecs, quality presets (`high`/`medium`/`low`) and resolution presets (`original`–`1080p`);
+  uses direct stream copy (remux) when possible (adapted from `PL2-G4/UC-VID-011` / `UC-VID-009`)
+- **Join videos (`concat`)**: concatenate 2+ project videos (duplicates allowed) with automatic
+  letterbox normalization to the first clip's resolution/fps and silence padding for silent clips,
+  supporting pre- and post-concat pipeline steps (adapted from `PL2-G4/UC-VID-012`)
+- **Manage audio (`audio`)**: remove audio (stream copy when compatible, rejects silent-only
+  projects without charging quota), extract audio tracks (MP3/M4A/WAV) or replace audio with an
+  uploaded project audio file (shortest/loop/pad + volume control) (adapted from `PL2-G4/UC-VID-002`)
 - **Automatic subtitles**: local speech recognition (Faster-Whisper), captions burned into the
   video in the spoken language — see [Video Tools](#-video-tools)
 - **Extract frames**: turn every video into up to 100 PNG/JPEG stills, by count or interval,
@@ -48,7 +57,6 @@ PictuRAS is a web-based image and video editing platform that combines tradition
 - **Shared effects**: brightness, contrast, saturation, binarization, border, resize, rotate and
   crop also apply to every frame of a video
 - **Fast preview**: previews render only the first 3 s (`VIDEO_PREVIEW_SECONDS`)
-- **Export**: always MP4 (H.264 + AAC), keeping the original audio
 - AI tools, watermark and PDF export are image-only and hidden in projects that contain videos
 
 ### AI-Powered Tools

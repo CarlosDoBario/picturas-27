@@ -62,6 +62,13 @@ output:
 - **PG64044** — Vítor Hugo Inácio Mina
 - **PG65418** — João Pedro Belece Bernardo
 
+## Phase 3 features — adapted from Group PL2-G4, 2026/2027
+
+Format conversion (`convert`), video concatenation (`concat`) and audio management (`audio`:
+remove, extract and replace) were adapted to the current PictuRAS architecture from PL2-G4's
+Phase 1 specifications (`UC-VID-002`, `UC-VID-009`, `UC-VID-011`, `UC-VID-012`) and FFmpeg
+filter patterns.
+
 ## Continuation — Group PL?-?, 2026/2027
 
 That is you. Add your names here as you start working on the project:

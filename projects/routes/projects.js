@@ -55,19 +55,99 @@ const { requireProjectVersion } = require("../middleware/projectVersion");
 // Video support
 const {
   isVideoFile,
+  isAudioFile,
   isVideoMedia,
   videoOutputName,
   probeVideoBuffer,
+  probeAudioBuffer,
   validateVideo,
+  validateAudioTrack,
   imageTools,
   videoPipeline,
   unsupportedVideoTools,
   videoOps,
   validateFrameExtraction,
+  validateVideoPipeline,
+  concatSplit,
   insertPipelineTool,
 } = require("../utils/video");
 const { persistFrameResults } = require("../utils/frameResults");
 const { dispatchProcessBatch } = require("../utils/processBatch");
+
+async function fetchUserType(callerId) {
+  let userType = "anonymous";
+  try {
+    const r = await axios.get(users_ms + `${callerId}/type`, { httpsAgent });
+    if (r.data && r.data.type) userType = r.data.type;
+  } catch (_) {}
+  return userType;
+}
+
+async function refundQuota(callerId, ops) {
+  const n = parseInt(ops, 10);
+  if (!callerId || !Number.isFinite(n) || n <= 0) return;
+  try {
+    await axios.post(users_ms + `${callerId}/process/refund/${n}`, {}, { httpsAgent });
+  } catch (err) {
+    console.error("Error refunding operations:", err.message);
+  }
+}
+
+// Downloads any uploaded audio tracks referenced by `audio (replace)` steps and
+// returns a copy of `tools` with server-resolved `audioURI` paths.
+async function resolveAudioTracks(ownerId, projectId, project, tools) {
+  const needsAudio = (tools || []).some(
+    (t) => t.procedure === "audio" && t.params && t.params.mode === "replace" && t.params.audioKey
+  );
+  if (!needsAudio) return tools;
+
+  const audioDirRel = `/../images/users/${ownerId}/projects/${projectId}/audio`;
+  const audioDirAbs = path.join(__dirname, audioDirRel);
+  fs.mkdirSync(audioDirAbs, { recursive: true });
+
+  const resolvedMap = new Map();
+  for (const t of tools || []) {
+    if (t.procedure !== "audio" || !t.params || t.params.mode !== "replace") continue;
+    const key = t.params.audioKey;
+    if (!key || resolvedMap.has(key)) continue;
+
+    const track = (project.audioTracks || []).find((a) => a.storage_key === key);
+    if (!track) throw new Error("Selected audio track does not belong to this project");
+
+    const safeName = `${key.replace(/[^a-zA-Z0-9._-]/g, "_")}${path.extname(track.name || ".mp3")}`;
+    const localAbs = path.join(audioDirAbs, safeName);
+    const localRel = `./images/users/${ownerId}/projects/${projectId}/audio/${safeName}`;
+
+    const resp = await get_image_internal_url(ownerId, projectId, "src", key);
+    const streamResp = await axios.get(resp.data.url, { responseType: "stream" });
+    const writer = fs.createWriteStream(localAbs);
+    await new Promise((resolve, reject) => {
+      writer.on("finish", resolve);
+      writer.on("error", reject);
+      streamResp.data.pipe(writer);
+    });
+    resolvedMap.set(key, localRel);
+  }
+
+  return (tools || []).map((t) => {
+    if (t.procedure !== "audio" || !t.params || t.params.mode !== "replace") return t;
+    return {
+      procedure: t.procedure,
+      params: { ...t.params, audioURI: resolvedMap.get(t.params.audioKey) },
+    };
+  });
+}
+
+async function downloadProjectMedia(ownerId, projectId, img) {
+  const resp = await get_image_internal_url(ownerId, projectId, "src", img.og_img_key);
+  const imgResp = await axios.get(resp.data.url, { responseType: "stream" });
+  const writer = fs.createWriteStream(img.og_uri);
+  await new Promise((resolve, reject) => {
+    writer.on("finish", resolve);
+    writer.on("error", reject);
+    imgResp.data.pipe(writer);
+  });
+}
 
 const storage = multer.memoryStorage();
 var upload = multer({ storage: storage });
@@ -211,10 +291,16 @@ function process_msg() {
       if (msg_content.status === "error") {
         console.log(JSON.stringify(msg_content));
         if (/preview/.test(msg_id)) {
-          send_msg_client_preview_error(`update-client-preview-${uuidv4()}`, timestamp, runnerId, msg_content.error.code, msg_content.error.msg)
-        }
-        
-        else {
+          send_msg_client_preview_error(`update-client-preview-${uuidv4()}`, timestamp, runnerId, msg_content.error.code, msg_content.error.msg);
+        } else {
+          // Refund reserved operations once if the active run fails in a worker.
+          const tok = process.token || 0;
+          try {
+            const toRefund = await Project.claimPendingOps(process.user_id, process.project_id, tok);
+            if (toRefund > 0) await refundQuota(runnerId, toRefund);
+          } catch (refundErr) {
+            console.error("Error refunding ops on worker error:", refundErr.message);
+          }
           send_msg_client_error(
             user_msg_id,
             timestamp,
@@ -249,9 +335,9 @@ function process_msg() {
       // a video is processed in one go by the video worker, so its reply is
       // always the last one of the chain.
       const imgTools = imageTools(project);
-      // A video worker also returns an image for extraction previews, or frames
-      // for full extraction. Neither should enter the image-effect chain.
-      const chainEnd = sourceIsVideo || type === "video" || type === "frames" || next_pos >= imgTools.length;
+      // A video worker also returns an image for extraction previews, frames
+      // for full extraction, or audio for audio extraction. None enter the image chain.
+      const chainEnd = sourceIsVideo || type === "video" || type === "frames" || type === "audio" || next_pos >= imgTools.length;
       const isLast = type == "text" || chainEnd;
 
 if (/preview/.test(msg_id) && isLast) {
@@ -323,6 +409,7 @@ if (/preview/.test(msg_id) && isLast) {
       if (p.type != "text") {
         urls.imageUrl = url;
         if (p.type === "video") urls.mediaType = "video";
+        if (p.type === "audio") urls.mediaType = "audio";
       }
       else urls.textResults.push(url);
     }
@@ -415,7 +502,10 @@ if (/preview/.test(msg_id) && isLast) {
           img_id: img_id,
           project_id: process.project_id,
           user_id: process.user_id,
-          token: process.token || 0, 
+          token: process.token || 0,
+          ...(Array.isArray(msg_content.output.sourceVideoIds) && msg_content.output.sourceVideoIds.length > 0
+            ? { source_video_ids: msg_content.output.sourceVideoIds }
+            : {}),
         };
 
         await Result.create(result);
@@ -548,6 +638,13 @@ async function deleteProjectAndResources(userId, projectId) {
   for (let img of previous_img) {
     await delete_image(userId, projectId, "src", img.og_img_key);
     project["imgs"].remove(img);
+  }
+
+  // apagar faixas de áudio
+  for (let track of project.audioTracks || []) {
+    try {
+      await delete_image(userId, projectId, "src", track.storage_key);
+    } catch (_) {}
   }
 
   // apagar resultados
@@ -874,6 +971,14 @@ router.get("/:user/:project", checkSharePermission, async (req, res, next) => {
         name: project.name,
         tools: project.tools,
         imgs: [],
+        audioTracks: (project.audioTracks || []).map((t) => ({
+          _id: t._id,
+          name: t.name,
+          storage_key: t.storage_key,
+          duration: t.duration,
+          audio_codec: t.audio_codec,
+          size_bytes: t.size_bytes,
+        })),
         version: project.version,
       };
 
@@ -1042,7 +1147,16 @@ router.get("/:user/:project/process/url", checkSharePermission, async (req, res)
       const url = resp.data.url;
 
       if (r.type === "text") ans.texts.push({ og_img_id: r.img_id, name: r.file_name, url });
-      else ans.imgs.push({ result_id: String(r._id), og_img_id: r.img_id, name: r.file_name, url, type: r.type });
+      else ans.imgs.push({
+        result_id: String(r._id),
+        og_img_id: r.img_id,
+        name: r.file_name,
+        url,
+        type: r.type,
+        ...(Array.isArray(r.source_video_ids) && r.source_video_ids.length > 0
+          ? { source_video_ids: r.source_video_ids }
+          : {}),
+      });
     }
 
     return res.status(200).jsonp(ans);
@@ -1089,9 +1203,7 @@ router.post("/:user/:project/preview/:img", checkSharePermission, requireEditPer
         return res.status(400).jsonp("No tools selected");
       }
 
-      const pipelineError = validateFrameExtraction(project.tools);
-      if (pipelineError) return res.status(400).jsonp(pipelineError);
-
+      const userType = await fetchUserType(runnerUserId);
       const previewImg = project.imgs.filter((i) => i._id == req.params.img)[0];
       if (!previewImg) {
         return res.status(404).jsonp("No image with such id.");
@@ -1105,7 +1217,17 @@ router.post("/:user/:project/preview/:img", checkSharePermission, requireEditPer
             .status(400)
             .jsonp(`Effects not available for video: ${[...new Set(bad)].join(", ")}`);
         }
+        const pipelineError = validateVideoPipeline(project.tools, project, userType, req.params.img);
+        if (pipelineError) return res.status(400).jsonp(pipelineError);
+      } else {
+        const pipelineError = validateFrameExtraction(project.tools);
+        if (pipelineError) return res.status(400).jsonp(pipelineError);
       }
+
+      const split = previewIsVideo ? concatSplit(project) : null;
+      const isAudioExtract = project.tools.some(
+        (t) => t.procedure === "audio" && t.params && t.params.mode === "extract"
+      );
 
       // video: the whole pipeline goes in one message to the video worker,
       // which only processes the initial excerpt
@@ -1115,13 +1237,10 @@ router.post("/:user/:project/preview/:img", checkSharePermission, requireEditPer
       }
 
       const tool_name = tool.procedure;
-      const params = previewIsVideo
-        ? {
-            tools: videoPipeline(project, req.params.img),
-            preview: true,
-            progress: { user: runnerUserId, projectId: req.params.project, imgId: req.params.img },
-          }
-        : tool.params;
+      let params;
+      if (!previewIsVideo) {
+        params = tool.params;
+      }
 
       const source_path = `/../images/users/${ownerId}/projects/${req.params.project}/src`;
       const result_path = `/../images/users/${ownerId}/projects/${req.params.project}/preview`;
@@ -1145,8 +1264,12 @@ router.post("/:user/:project/preview/:img", checkSharePermission, requireEditPer
       if (cached) {
         // gerar URLs atuais (assinadas) a partir das keys guardadas
         const urls = { imageUrl: "", textResults: [] };
-        if (previewIsVideo && !project.tools.some((tool) => tool.procedure === "extract_frames")) {
-          urls.mediaType = "video";
+        if (previewIsVideo) {
+          if (isAudioExtract) {
+            urls.mediaType = "audio";
+          } else if (!project.tools.some((tool) => tool.procedure === "extract_frames")) {
+            urls.mediaType = "video";
+          }
         }
         if (cached.image_key) {
           const u = await get_image_public_url(ownerId, req.params.project, "preview_cache", cached.image_key);
@@ -1206,22 +1329,55 @@ router.post("/:user/:project/preview/:img", checkSharePermission, requireEditPer
       const og_img_uri = img.og_uri;
       const img_id = img._id;
 
-      const resp = await get_image_internal_url(
-        ownerId,
-        req.params.project,
-        "src",
-        img.og_img_key
-      );
-      const url = resp.data.url;
-
-      const img_resp = await axios.get(url, { responseType: "stream" });
-      const writer = fs.createWriteStream(og_img_uri);
-
-      await new Promise((resolve, reject) => {
-        writer.on("finish", resolve);
-        writer.on("error", reject);
-        img_resp.data.pipe(writer);
-      });
+      if (split) {
+        const videoById = new Map(project.imgs.filter(isVideoMedia).map((v) => [String(v._id), v]));
+        const clipIds = split.concatTool.params.videoIds.map(String);
+        const downloaded = new Set();
+        const inputs = [];
+        try {
+          for (const vid of clipIds) {
+            const clip = videoById.get(vid);
+            if (!clip) return res.status(400).jsonp("Concatenation clip not found in project");
+            if (!downloaded.has(vid)) {
+              await downloadProjectMedia(ownerId, req.params.project, clip);
+              downloaded.add(vid);
+            }
+            const preRaw = split.preTools
+              .filter((t) => {
+                if (!["trim", "speed"].includes(t.procedure)) return true;
+                const target = t.params && t.params.imgId;
+                return !target || String(target) === vid;
+              })
+              .map((t) => ({ procedure: t.procedure, params: t.params }));
+            const preResolved = await resolveAudioTracks(ownerId, req.params.project, project, preRaw);
+            inputs.push({ inputImageURI: clip.og_uri, tools: preResolved });
+          }
+          const postResolved = await resolveAudioTracks(ownerId, req.params.project, project, split.postTools);
+          params = {
+            concat: { inputs, postTools: postResolved, sourceVideoIds: clipIds },
+            preview: true,
+            progress: { user: runnerUserId, projectId: req.params.project, imgId: req.params.img },
+          };
+        } catch (e) {
+          return res.status(400).jsonp(e.message || "Error preparing concatenation preview");
+        }
+      } else {
+        try {
+          await downloadProjectMedia(ownerId, req.params.project, img);
+          if (previewIsVideo) {
+            const vTools = await resolveAudioTracks(
+              ownerId, req.params.project, project, videoPipeline(project, req.params.img)
+            );
+            params = {
+              tools: vTools,
+              preview: true,
+              progress: { user: runnerUserId, projectId: req.params.project, imgId: req.params.img },
+            };
+          }
+        } catch (e) {
+          return res.status(400).jsonp(e.message || "Error preparing preview media");
+        }
+      }
 
       const img_name_parts = img.new_uri.split("/");
       const img_name = img_name_parts[img_name_parts.length - 1];
@@ -1279,7 +1435,7 @@ function addProjectMedia(kind) {
       return res.status(400).jsonp("Videos must be uploaded through the /video endpoint.");
     }
     if (kind === "video" && !fileIsVideo) {
-      return res.status(400).jsonp("Only video files (.mp4, .mov, .webm) can be uploaded here.");
+      return res.status(400).jsonp("Only video files (.mp4, .mov, .webm, .avi, .mkv) can be uploaded here.");
     }
 
     Project.getOne(req.params.user, req.params.project)
@@ -1393,6 +1549,136 @@ router.post(
   addProjectMedia("video")
 );
 
+// Upload a replacement audio track to a project
+router.post(
+  "/:user/:project/audio",
+  checkSharePermission,
+  requireEditPermission,
+  enforcePresenceLimit,
+  requireProjectVersion,
+  upload.single("audio"),
+  async (req, res) => {
+    if (!req.file) {
+      return res.status(400).jsonp("No audio file found");
+    }
+    if (!isAudioFile(req.file.originalname, req.file.mimetype)) {
+      return res.status(400).jsonp("Only audio files (.mp3, .wav, .m4a, .aac, .ogg, .flac) can be uploaded here.");
+    }
+    try {
+      const project = await Project.getOne(req.params.user, req.params.project);
+      if (!project) return res.status(404).jsonp("Project not found");
+
+      const userType = await fetchUserType(getCallerId(req));
+      let audioMeta;
+      try {
+        audioMeta = await probeAudioBuffer(req.file.buffer, req.file.originalname);
+      } catch (e) {
+        return res.status(400).jsonp(e.message);
+      }
+      const reason = validateAudioTrack(audioMeta, req.file.originalname, req.file.mimetype, userType);
+      if (reason) return res.status(400).jsonp(reason);
+
+      const data = new FormData();
+      data.append("file", req.file.buffer, {
+        filename: req.file.originalname,
+        contentType: req.file.mimetype,
+      });
+      const resp = await post_image(req.params.user, req.params.project, "src", data);
+      const storageKey = resp.data.data.imageKey.split("/").pop();
+
+      const track = {
+        name: req.file.originalname,
+        storage_key: storageKey,
+        duration: audioMeta.duration,
+        audio_codec: audioMeta.audio_codec,
+        format_name: audioMeta.format_name,
+        size_bytes: audioMeta.size_bytes,
+      };
+      project.audioTracks = [...(project.audioTracks || []), track];
+
+      const updated = await Project.updateIfVersion(
+        req.params.user,
+        req.params.project,
+        project,
+        req.expectedVersion
+      );
+      if (!updated) {
+        try { await delete_image(req.params.user, req.params.project, "src", storageKey); } catch (_) {}
+        const fresh = await Project.getOne(req.params.user, req.params.project);
+        return res.status(409).jsonp({
+          message: "Project version conflict",
+          serverVersion: fresh?.version ?? null,
+        });
+      }
+
+      const saved = updated.audioTracks[updated.audioTracks.length - 1];
+      res.set("X-Project-Version", String(updated.version));
+      return res.status(201).jsonp({
+        _id: saved._id,
+        name: saved.name,
+        storage_key: saved.storage_key,
+        duration: saved.duration,
+        audio_codec: saved.audio_codec,
+        size_bytes: saved.size_bytes,
+      });
+    } catch (err) {
+      console.error("Error uploading audio track:", err);
+      return res.status(500).jsonp("Error storing audio track");
+    }
+  }
+);
+
+// Delete an uploaded audio track from a project
+router.delete(
+  "/:user/:project/audio/:audioId",
+  checkSharePermission,
+  requireEditPermission,
+  enforcePresenceLimit,
+  requireProjectVersion,
+  async (req, res) => {
+    try {
+      const project = await Project.getOne(req.params.user, req.params.project);
+      if (!project) return res.status(404).jsonp("Project not found");
+
+      const track = (project.audioTracks || []).find((t) => String(t._id) === String(req.params.audioId));
+      if (!track) return res.status(404).jsonp("Audio track not found");
+
+      const inUse = (project.tools || []).some(
+        (t) => t.procedure === "audio" && t.params && t.params.mode === "replace" && t.params.audioKey === track.storage_key
+      );
+      if (inUse) {
+        return res.status(400).jsonp("This audio track is currently used by an Audio (replace) tool. Remove or update that tool first.");
+      }
+
+      try {
+        await delete_image(req.params.user, req.params.project, "src", track.storage_key);
+      } catch (_) {}
+      project.audioTracks = (project.audioTracks || []).filter(
+        (t) => String(t._id) !== String(req.params.audioId)
+      );
+
+      const updated = await Project.updateIfVersion(
+        req.params.user,
+        req.params.project,
+        project,
+        req.expectedVersion
+      );
+      if (!updated) {
+        const fresh = await Project.getOne(req.params.user, req.params.project);
+        return res.status(409).jsonp({
+          message: "Project version conflict",
+          serverVersion: fresh?.version ?? null,
+        });
+      }
+      res.set("X-Project-Version", String(updated.version));
+      return res.sendStatus(204);
+    } catch (err) {
+      console.error("Error deleting audio track:", err);
+      return res.status(500).jsonp("Error deleting audio track");
+    }
+  }
+);
+
 // Add new tool to a project
 router.post("/:user/:project/tool", checkSharePermission, requireEditPermission, enforcePresenceLimit, requireProjectVersion, (req, res, next) => {
   // Reject posts to tools that don't fullfil the requirements
@@ -1423,7 +1709,7 @@ router.post("/:user/:project/tool", checkSharePermission, requireEditPermission,
         .then(async (project) => {
           const tool = { procedure: req.body.procedure, params: req.body.params };
           const tools = insertPipelineTool(project.tools, tool);
-          const pipelineError = validateFrameExtraction(tools);
+          const pipelineError = validateVideoPipeline(tools, project, resp.data.type);
           if (pipelineError) return res.status(400).jsonp(pipelineError);
           project.tools = tools;
 
@@ -1477,7 +1763,8 @@ router.post(
       .then(async (project) => {
         if (!Array.isArray(req.body)) return res.status(400).jsonp("Tools must be an array");
         const tools = req.body.map((tool, position) => ({ ...tool, position }));
-        const pipelineError = validateFrameExtraction(tools);
+        const userType = await fetchUserType(getCallerId(req));
+        const pipelineError = validateVideoPipeline(tools, project, userType);
         if (pipelineError) return res.status(400).jsonp(pipelineError);
         project.tools = tools;
 
@@ -1543,7 +1830,8 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
         return;
       }
 
-      const pipelineError = validateFrameExtraction(project.tools);
+      const userType = await fetchUserType(runnerUserId);
+      const pipelineError = validateVideoPipeline(project.tools, project, userType);
       if (pipelineError) return res.status(400).jsonp(pipelineError);
 
       // Video
@@ -1599,29 +1887,84 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
         fs.mkdirSync(path.join(__dirname, result_path), { recursive: true });
 
         const pendingJobs = [];
+        const split = hasVideos ? concatSplit(project) : null;
+
+        if (split) {
+          // Download all unique clips referenced by concat, and dispatch ONE atomic video job.
+          const videoById = new Map(project.imgs.filter(isVideoMedia).map((v) => [String(v._id), v]));
+          const clipIds = split.concatTool.params.videoIds.map(String);
+          const downloaded = new Set();
+          const inputs = [];
+          try {
+            for (const vid of clipIds) {
+              const clip = videoById.get(vid);
+              if (!clip) {
+                res.status(400).jsonp("One or more videos selected for joining are not available in this project");
+                return false;
+              }
+              if (!downloaded.has(vid)) {
+                await downloadProjectMedia(ownerId, req.params.project, clip);
+                downloaded.add(vid);
+              }
+              const preRaw = split.preTools
+                .filter((t) => {
+                  if (!["trim", "speed"].includes(t.procedure)) return true;
+                  const target = t.params && t.params.imgId;
+                  return !target || String(target) === vid;
+                })
+                .map((t) => ({ procedure: t.procedure, params: t.params }));
+              const preResolved = await resolveAudioTracks(ownerId, req.params.project, project, preRaw);
+              inputs.push({ inputImageURI: clip.og_uri, tools: preResolved });
+            }
+          } catch (e) {
+            res.status(400).jsonp(e.message || "Error acquiring source videos");
+            return false;
+          }
+          let postResolved;
+          try {
+            postResolved = await resolveAudioTracks(ownerId, req.params.project, project, split.postTools);
+          } catch (e) {
+            res.status(400).jsonp(e.message || "Error acquiring audio track");
+            return false;
+          }
+          const firstClip = videoById.get(clipIds[0]);
+          const msg_id = `request-${uuidv4()}`;
+          const timestamp = new Date().toISOString();
+          const og_img_uri = firstClip.og_uri;
+          const new_img_uri = `./images/users/${ownerId}/projects/${req.params.project}/out/concatenated.mp4`;
+          pendingJobs.push({
+            process: {
+              user_id: ownerId,
+              runner_id: runnerUserId,
+              project_id: req.params.project,
+              img_id: firstClip._id,
+              msg_id,
+              cur_pos: 0,
+              og_img_uri,
+              new_img_uri,
+              cancelToken: project.cancelToken || 0,
+              token: runToken,
+            },
+            msg_id,
+            timestamp,
+            og_img_uri,
+            new_img_uri,
+            tool_name: "video",
+            params: {
+              concat: { inputs, postTools: postResolved, sourceVideoIds: clipIds },
+              preview: false,
+              progress: { user: runnerUserId, projectId: req.params.project, imgId: String(firstClip._id) },
+            },
+          });
+        }
 
         for (let img of project.imgs) {
-          let url = "";
+          if (split && isVideoMedia(img)) continue; // handled by the single concat job above
           try {
-            const resp = await get_image_internal_url(
-              ownerId,
-              req.params.project,
-              "src",
-              img.og_img_key
-            );
-            url = resp.data.url;
-
-            const img_resp = await axios.get(url, { responseType: "stream" });
-            const writer = fs.createWriteStream(img.og_uri);
-
-            await new Promise((resolve, reject) => {
-              writer.on("finish", resolve);
-              writer.on("error", reject);
-              img_resp.data.pipe(writer);
-            });
+            await downloadProjectMedia(ownerId, req.params.project, img);
           } catch (_) {
             res.status(400).jsonp("Error acquiring source images");
-            return;
+            return false;
           }
 
           const msg_id = `request-${uuidv4()}`;
@@ -1634,8 +1977,17 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
           if (isVideoMedia(img)) {
             // video: the whole pipeline in a single message to the video worker
             tool_name = "video";
+            let vTools;
+            try {
+              vTools = await resolveAudioTracks(
+                ownerId, req.params.project, project, videoPipeline(project, img._id)
+              );
+            } catch (e) {
+              res.status(400).jsonp(e.message || "Error acquiring audio track");
+              return false;
+            }
             params = {
-              tools: videoPipeline(project, img._id),
+              tools: vTools,
               preview: false,
               progress: { user: runnerUserId, projectId: req.params.project, imgId: String(img._id) },
             };
@@ -1671,9 +2023,11 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
             send: (job) => send_msg_tool(job.msg_id, job.timestamp, job.og_img_uri, job.new_img_uri, job.tool_name, job.params),
           });
         } catch (error) {
-          return res.status(603).jsonp("Could not start all processing requests. Please try again.");
+          res.status(603).jsonp("Could not start all processing requests. Please try again.");
+          return false;
         }
         res.sendStatus(201);
+        return true;
       };
 
       // Caso 1: sem advanced tools -> não é preciso falar com users-ms
@@ -1741,23 +2095,24 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
         return;
       }
 
-      // Caso 2: com advanced tools -> verificar quota no users-ms
+      // Caso 2: com advanced tools ou video ops -> verificar e reservar quota no users-ms
       const callerId = getCallerId(req);
+      const totalOps = adv_ops + vid_ops;
       axios
-        .get(users_ms + `${callerId}/process/${adv_ops + vid_ops}`, { httpsAgent: httpsAgent })
+        .get(users_ms + `${callerId}/process/${totalOps}`, { httpsAgent: httpsAgent })
         .then(async (resp) => {
           const can_process = resp.data;
 
           if (!can_process) {
-            res.status(404).jsonp("No more daily_operations available");
+            res.status(403).jsonp("No more daily_operations available");
             return;
           }
 
           try {
             // Marcamos que já pagámos todas as tools avançadas atuais
-            // (charged + newTools === totalAdv)
+            // e guardamos totalOps (adv + video) para estorno em erro/cancelamento.
             project.chargedAdvancedTools = charged + newTools;
-            project.pendingAdvancedOps = adv_ops;
+            project.pendingAdvancedOps = totalOps;
 
             project.prevCommittedToken = project.committedToken || 0;
 
@@ -1772,6 +2127,7 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
             );
 
             if (!updated) {
+              await refundQuota(callerId, totalOps);
               const fresh = await Project.getOne(ownerId, req.params.project);
               return res.status(409).jsonp({
                 message: "Project version conflict",
@@ -1783,10 +2139,15 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
 
             runToken = updated.activeToken; // token desta execução
 
-            await startProcessing();
+            const started = await startProcessing();
+            if (!started) {
+              await Project.claimPendingOps(ownerId, req.params.project, runToken);
+              await refundQuota(callerId, totalOps);
+            }
           } catch (e) {
-            console.error("Error starting processing (advanced tools):", e);
-            res.status(500).jsonp("Error processing project");
+            console.error("Error starting processing (advanced/video tools):", e);
+            await refundQuota(callerId, totalOps);
+            if (!res.headersSent) res.status(500).jsonp("Error processing project");
           }
         })
         .catch((err) => {
@@ -1794,9 +2155,10 @@ router.post("/:user/:project/process", checkSharePermission, requireEditPermissi
             message: err.message,
             status: err.response?.status,
             data: err.response?.data,
-            url: users_ms + `${callerId}/process/${adv_ops + vid_ops}`,
+            url: users_ms + `${callerId}/process/${totalOps}`,
             callerId,
             adv_ops,
+            vid_ops,
           });
 
           if (err.response) {
@@ -1869,7 +2231,8 @@ router.put(
             _id: prev_tool._id,
           };
 
-          const pipelineError = validateFrameExtraction(project.tools);
+          const userType = await fetchUserType(getCallerId(req));
+          const pipelineError = validateVideoPipeline(project.tools, project, userType);
           if (pipelineError) return res.status(400).jsonp(pipelineError);
 
           const updated = await Project.updateIfVersion(

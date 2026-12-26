@@ -3,6 +3,8 @@ import {
   addProject,
   addProjectImages,
   addProjectTool,
+  uploadProjectAudio,
+  deleteProjectAudio,
   deleteProject,
   deleteProjectImages,
   deleteProjectTool,
@@ -187,10 +189,70 @@ export const useDownloadProjectImage = (edited?: boolean) => {
     mutationFn: downloadProjectImage,
     onSuccess: async (image) => {
       const blobUrl = await createBlobUrlFromFile(image.file);
-      downloadBlob(
-        edited ? image.name.split(".")[0] + "_edited" : image.name,
-        blobUrl,
-      );
+      const dot = image.name.lastIndexOf(".");
+      const targetName =
+        edited && dot > 0
+          ? `${image.name.slice(0, dot)}_edited${image.name.slice(dot)}`
+          : edited
+            ? `${image.name}_edited`
+            : image.name;
+      downloadBlob(targetName, blobUrl);
+    },
+  });
+};
+
+export const useUploadProjectAudio = (
+  uid: string,
+  pid: string,
+  token: string,
+  ownerId?: string,
+  shareId?: string,
+) => {
+  const qc = useQueryClient();
+  const projectKey = ["project", uid, pid, token, ownerId, shareId];
+
+  return useMutation({
+    mutationFn: (args: { file: File; projectVersion: number }) =>
+      uploadProjectAudio({
+        uid,
+        pid,
+        token,
+        file: args.file,
+        ownerId,
+        shareId,
+        projectVersion: args.projectVersion,
+      }),
+    onSuccess: (resp) => {
+      bumpProjectVersion(qc, projectKey, resp.newVersionHeader);
+      qc.invalidateQueries({ queryKey: projectKey, refetchType: "all" });
+    },
+  });
+};
+
+export const useDeleteProjectAudio = (
+  uid: string,
+  pid: string,
+  token: string,
+  ownerId?: string,
+  shareId?: string,
+) => {
+  const qc = useQueryClient();
+  const projectKey = ["project", uid, pid, token, ownerId, shareId];
+
+  return useMutation({
+    mutationFn: (args: { audioId: string; projectVersion: number }) =>
+      deleteProjectAudio({
+        uid,
+        pid,
+        audioId: args.audioId,
+        token,
+        ownerId,
+        shareId,
+        projectVersion: args.projectVersion,
+      }),
+    onSuccess: (newVersionHeader) => {
+      bumpProjectVersion(qc, projectKey, newVersionHeader);
+      qc.invalidateQueries({ queryKey: projectKey, refetchType: "all" });
     },
   });
 };

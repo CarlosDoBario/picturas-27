@@ -159,11 +159,18 @@ export function ToolbarButton({
 
   function handleDeleteTool() {
     if (!canEdit) return;
-    if (!prevTool) return;
+    if (!prevTool) {
+      setOpen(false);
+      return;
+    }
 
     deleteTool.mutate(
       { toolId: prevTool._id, projectVersion: project.version },
       {
+        onSuccess: () => {
+          setHasUnsavedChanges(false);
+          setOpen(false);
+        },
         onError: (error) => {
           if (handleProjectConflict(error)) return;
           const { title, description } = getErrorMessage("project-update", error);
@@ -180,22 +187,21 @@ export function ToolbarButton({
     // Start waiting before sending: a cached preview can arrive before HTTP success.
     setWaiting(true);
     preview.setWaiting(tool.procedure);
-    const hasSubtitles = tool.procedure === "subtitles" ||
-      project.tools.some((item) => item.procedure === "subtitles");
-    const hasExtraction = tool.procedure === "extract_frames" ||
-      project.tools.some((item) => item.procedure === "extract_frames");
-    const timeoutMs = hasSubtitles || hasExtraction ? 10 * 60 * 1000 : 10000 * (project.tools.length + 1);
+    const hasLongVideoOp =
+      ["subtitles", "extract_frames", "convert", "concat", "audio"].includes(tool.procedure) ||
+      project.tools.some((item) =>
+        ["subtitles", "extract_frames", "convert", "concat", "audio"].includes(item.procedure),
+      );
+    const timeoutMs = hasLongVideoOp ? 10 * 60 * 1000 : 10000 * (project.tools.length + 1);
     previewTimer.current = setTimeout(() => {
       previewTimer.current = null;
       setWaiting(false);
       preview.setWaiting("");
       toast({
         title: "Preview timed out",
-        description: hasSubtitles
-          ? "Subtitles are taking longer than expected. The worker may still be downloading the speech model or processing another video. Try again later."
-          : hasExtraction
-            ? "Frame extraction may process the complete edited video. The worker may still be busy. Try again later."
-            : "The preview took too long to load.",
+        description: hasLongVideoOp
+          ? "Video processing is taking longer than expected. The worker may still be busy. Try again later."
+          : "The preview took too long to load.",
         variant: "destructive",
       });
     }, timeoutMs);

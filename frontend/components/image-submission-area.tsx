@@ -31,15 +31,23 @@ export default function ImageSubmissionArea({
       "video/mp4",
       "video/quicktime",
       "video/webm",
+      "video/x-msvideo",
+      "video/avi",
+      "video/x-matroska",
     ];
+    const videoExts = [".mp4", ".mov", ".webm", ".avi", ".mkv"];
 
     // Extract images from zip files and filter out incompatible files
     const compatibleFiles: File[] = [];
     for (const file of acceptedFiles) {
+      const lower = file.name.toLowerCase();
       if (file.type === "application/zip") {
         const extractedFiles = await extractZipImages(file);
         compatibleFiles.push(...extractedFiles);
-      } else if (compatibleFileTypes.includes(file.type)) {
+      } else if (
+        compatibleFileTypes.includes(file.type) ||
+        videoExts.some((ext) => lower.endsWith(ext))
+      ) {
         compatibleFiles.push(file);
       }
     }

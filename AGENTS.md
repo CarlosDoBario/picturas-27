@@ -70,6 +70,24 @@ Behind the gateway:
   is a frame manifest; preview is a contact sheet across the edited timeline. The
   orchestrator saves each frame as a separate image Result with the source `img_id`
   and unique result ID/name. Register all batch Process records before dispatch.
+- `convert` (`Tools/video/convert.py`, adapted from `PL2-G4/UC-VID-011` / `UC-VID-009`) is
+  video-only, project-wide, terminal and unique (mutually exclusive with `extract_frames` and
+  `audio` extract). Supports MP4, MOV, AVI, WebM and MKV with validated codec matrix, quality
+  presets (`high`/`medium`/`low`) and aspect-preserving resolution presets (`original`–`1080p`,
+  capped by profile limits). Uses stream copy (remux) when it is the only step and codecs match;
+  preview always outputs browser-playable MP4.
+- `concat` (`Tools/video/concat.py`, adapted from `PL2-G4/UC-VID-012`) is video-only,
+  project-wide and unique. Accepts 2+ ordered project video IDs (duplicates allowed) up to
+  profile limits (`VIDEO_*_MAX_CONCAT_CLIPS` and `VIDEO_*_MAX_DURATION_S`). Runs pre-concat
+  tools per clip, normalizes clips to the first clip's even resolution/fps (letterbox) and
+  injects silence for silent clips when any clip has audio, then runs post-concat tools as one
+  atomic job. Saves `source_video_ids` on the `Result` document.
+- `audio` (`Tools/video/audio.py`, adapted from `PL2-G4/UC-VID-002`) is video-only and
+  project-wide with three modes: `remove` (stream copy when H.264 and sole step; rejects
+  all-silent projects before charging quota), `extract` (terminal, MP3/M4A/WAV output stored as
+  `type: "audio"` and rendered with `<audio controls>`), and `replace` (uses a project-owned
+  audio track uploaded via `POST /:user/:project/audio`, with `shortest`/`loop`/`pad` and
+  volume 0–2).
 - In projects with videos the frontend hides image-only tools (AI, watermark) and PDF export.
 
 ## Running and testing

@@ -30,10 +30,21 @@ const imgSchema = new mongoose.Schema({
 });
 
 
+const audioTrackSchema = new mongoose.Schema({
+  name: { type: String, required: true },
+  storage_key: { type: String, required: true },
+  duration: { type: Number, default: 0 },
+  audio_codec: { type: String, default: null },
+  format_name: { type: String, default: null },
+  size_bytes: { type: Number, default: 0 },
+  uploadedAt: { type: Date, default: Date.now },
+});
+
 const projectSchema = new mongoose.Schema({
   name: { type: String, required: true },
   user_id: { type: mongoose.Schema.Types.ObjectId, required: true },
   imgs: { type: [imgSchema], default: [] },
+  audioTracks: { type: [audioTrackSchema], default: [] },
   tools: { type: [toolSchema], default: [] },
   version: { type: Number, default: 0 },
   activeToken: { type: Number, default: 0 },

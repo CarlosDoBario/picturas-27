@@ -106,14 +106,18 @@ export function AppliedToolsList() {
     reorder.mutate(
       { tools: withPositions, projectVersion: project.version, opId },
       {
-        onSuccess: () => {
+        onSuccess: (newVersionHeader) => {
           // reorder também invalida resultados (a pipeline mudou)
           clearResultsCache();
+          const nextVersion =
+            newVersionHeader && Number.isFinite(Number(newVersionHeader))
+              ? Number(newVersionHeader)
+              : project.version;
 
-          if (mode === "edit" && imageId) {
+          if (mode === "edit" && imageId && withPositions.length > 0) {
             preview.mutate({
               imageId,
-              projectVersion: project.version,
+              projectVersion: nextVersion,
             });
           }
         },
@@ -132,6 +136,7 @@ export function AppliedToolsList() {
 
   function handleRemove(id: string) {
     const opId = crypto.randomUUID();
+    const updated = tools.filter((t) => t._id !== id);
     deleteTool.mutate(
       {
         toolId: id,
@@ -139,15 +144,20 @@ export function AppliedToolsList() {
         opId,
       },
       {
-        onSuccess: () => {
-          setTools(tools.filter((t) => t._id !== id));
+        onSuccess: (newVersionHeader) => {
+          setTools(updated);
 
           // pipeline mudou => resultados atuais já não servem
           clearResultsCache();
 
-          // se estiver em edit, podes forçar preview (opcional)
-          if (mode === "edit" && imageId) {
-            preview.mutate({ imageId, projectVersion: project.version });
+          const nextVersion =
+            newVersionHeader && Number.isFinite(Number(newVersionHeader))
+              ? Number(newVersionHeader)
+              : project.version;
+
+          // Only request preview if there is still at least one tool remaining
+          if (mode === "edit" && imageId && updated.length > 0) {
+            preview.mutate({ imageId, projectVersion: nextVersion });
           }
         },
         onError: (error) => {
@@ -177,19 +187,21 @@ export function AppliedToolsList() {
         opId,
       },
       {
-        onSuccess: () => {
+        onSuccess: (newVersionHeader) => {
           const updated = tools.slice(0, -1);
           setTools(updated);
 
           // pipeline mudou => limpar results 
           clearResultsCache();
 
+          const nextVersion =
+            newVersionHeader && Number.isFinite(Number(newVersionHeader))
+              ? Number(newVersionHeader)
+              : project.version;
+
           // preview (edit mode)
-          if (mode === "edit" && imageId) {
-            // se não houver tools, não faz sentido preview com pipeline vazia
-            if (updated.length > 0) {
-              preview.mutate({ imageId, projectVersion: project.version });
-            }
+          if (mode === "edit" && imageId && updated.length > 0) {
+            preview.mutate({ imageId, projectVersion: nextVersion });
           }
         },
         onError: (error) => {

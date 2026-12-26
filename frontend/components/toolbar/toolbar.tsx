@@ -35,6 +35,9 @@ import TrimTool from "./trim-tool";
 import SpeedTool from "./speed-tool";
 import SubtitlesTool from "./subtitles-tool";
 import ExtractFramesTool from "./extract-frames-tool";
+import ConvertTool from "./convert-tool";
+import ConcatTool from "./concat-tool";
+import AudioTool from "./audio-tool";
 import { isVideo } from "@/lib/projects";
 
 export function Toolbar() {
@@ -67,7 +70,7 @@ export function Toolbar() {
   if (hasVideos && view === "grid") return null;
 
   return (
-    <div className="flex h-full w-24 flex-col justify-between items-stretch border-r bg-background p-2">
+    <div className="flex h-full w-24 flex-col justify-between items-stretch border-r bg-background p-2 overflow-y-auto">
       <div className="flex flex-col gap-2 items-center">
         <span className="text-sm text-gray-500">Tools</span>
         <BrightnessTool disabled={disabled} />
@@ -82,6 +85,9 @@ export function Toolbar() {
         <TrimTool disabled={disabled} />
         <SpeedTool disabled={disabled} />
         {hasVideos && <SubtitlesTool disabled={disabled} />}
+        {hasVideos && <AudioTool disabled={disabled} />}
+        {hasVideos && <ConcatTool disabled={disabled} />}
+        {hasVideos && <ConvertTool disabled={disabled} />}
         {hasVideos && <ExtractFramesTool disabled={disabled} />}
         {!hasVideos && (
           <>

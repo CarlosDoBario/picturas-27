@@ -25,12 +25,22 @@ export interface Project {
   version: number;
 }
 
+export interface AudioTrackInfo {
+  _id: string;
+  name: string;
+  storage_key: string;
+  duration: number;
+  audio_codec: string | null;
+  size_bytes: number;
+}
+
 export interface SingleProject {
   _id: string;
   user_id: string;
   name: string;
   tools: ProjectToolResponse[];
   imgs: ProjectImage[];
+  audioTracks?: AudioTrackInfo[];
   version: number;
 
 }
@@ -48,17 +58,24 @@ export interface ProjectImage {
   _id: string;
   name: string;
   url: string;
-  // A project media item can be an image or a video
-  media_type?: "image" | "video";
+  // A project media item can be an image, a video, or an extracted audio track
+  media_type?: "image" | "video" | "audio";
   video?: VideoInfo;
+  source_video_ids?: string[];
 }
 
-export const VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm"];
+export const VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".avi", ".mkv"];
+export const AUDIO_EXTENSIONS = [".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac"];
 
 export const isVideo = (img?: Pick<ProjectImage, "name" | "media_type">) =>
   !!img &&
   (img.media_type === "video" ||
     VIDEO_EXTENSIONS.some((ext) => img.name?.toLowerCase().endsWith(ext)));
+
+export const isAudio = (img?: Pick<ProjectImage, "name" | "media_type">) =>
+  !!img &&
+  (img.media_type === "audio" ||
+    AUDIO_EXTENSIONS.some((ext) => img.name?.toLowerCase().endsWith(ext)));
 
 export interface ProjectImageText {
   _id: string;
@@ -228,6 +245,7 @@ export const fetchProject = async (
     user_id: response.data.user_id,
     name: response.data.name,
     imgs: response.data.imgs,
+    audioTracks: response.data.audioTracks ?? [],
     tools: response.data.tools,
     version: response.data.version,
   } as SingleProject;
@@ -487,6 +505,86 @@ export const addProjectImages = async ({
   }
     return lastVersion;
 
+};
+
+export const uploadProjectAudio = async ({
+  uid,
+  pid,
+  token,
+  file,
+  ownerId,
+  shareId,
+  projectVersion,
+}: {
+  uid: string;
+  pid: string;
+  token: string;
+  file: File;
+  ownerId?: string;
+  shareId?: string;
+  projectVersion: number;
+}) => {
+  const query = buildQuery({ ownerId, shareId });
+  const pathUid = pathUidFor(uid, ownerId, shareId);
+  const formData = new FormData();
+  formData.append("audio", file);
+
+  const response = await api.post<AudioTrackInfo>(
+    `/projects/${pathUid}/${pid}/audio${query}`,
+    formData,
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "multipart/form-data",
+        "X-Project-Version": String(projectVersion),
+      },
+    },
+  );
+
+  if (response.status < 200 || response.status >= 300) {
+    throw new Error("Failed to upload audio track");
+  }
+
+  return {
+    track: response.data,
+    newVersionHeader: response.headers?.["x-project-version"],
+  };
+};
+
+export const deleteProjectAudio = async ({
+  uid,
+  pid,
+  audioId,
+  token,
+  ownerId,
+  shareId,
+  projectVersion,
+}: {
+  uid: string;
+  pid: string;
+  audioId: string;
+  token: string;
+  ownerId?: string;
+  shareId?: string;
+  projectVersion: number;
+}) => {
+  const query = buildQuery({ ownerId, shareId });
+  const pathUid = pathUidFor(uid, ownerId, shareId);
+  const response = await api.delete(
+    `/projects/${pathUid}/${pid}/audio/${audioId}${query}`,
+    {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "X-Project-Version": String(projectVersion),
+      },
+    },
+  );
+
+  if (response.status !== 204) {
+    throw new Error("Failed to delete audio track");
+  }
+
+  return response.headers?.["x-project-version"];
 };
 
 export const deleteProjectImages = async ({
@@ -852,6 +950,7 @@ export const fetchProjectResults = async (
       name: string;
       url: string;
       type?: string;
+      source_video_ids?: string[];
     }[];
     texts: {
       og_img_id: string;
@@ -890,7 +989,13 @@ export const fetchProjectResults = async (
           _id: img.result_id ?? `${img.og_img_id}:${img.name}`,
           name: img.name,
           url: img.url,
-          media_type: img.type === "video" ? "video" : "image",
+          media_type:
+            img.type === "video"
+              ? "video"
+              : img.type === "audio"
+                ? "audio"
+                : "image",
+          source_video_ids: img.source_video_ids,
         }) as ProjectImage,
     ),
     texts: texts,

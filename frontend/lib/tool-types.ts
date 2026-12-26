@@ -84,6 +84,37 @@ export interface ExtractFramesParams {
   format: "png" | "jpeg";
 }
 
+export type ConvertFormat = "mp4" | "mov" | "avi" | "webm" | "mkv";
+export type ConvertVideoCodec = "auto" | "h264" | "mpeg4" | "vp9";
+export type ConvertAudioCodec = "auto" | "aac" | "mp3" | "opus" | "none";
+export type ConvertQuality = "high" | "medium" | "low";
+export type ConvertResolution = "original" | "1080p" | "720p" | "480p" | "360p";
+
+export interface ConvertToolParams {
+  format: ConvertFormat;
+  videoCodec: ConvertVideoCodec;
+  audioCodec: ConvertAudioCodec;
+  quality: ConvertQuality;
+  resolution: ConvertResolution;
+}
+
+export interface ConcatToolParams {
+  videoIds: string[];
+}
+
+export type AudioMode = "remove" | "extract" | "replace";
+export type AudioExtractFormat = "mp3" | "aac" | "wav";
+export type AudioFitMode = "shortest" | "loop" | "pad";
+
+export interface AudioToolParams {
+  mode: AudioMode;
+  format?: AudioExtractFormat;
+  audioKey?: string;
+  audioName?: string;
+  fitMode?: AudioFitMode;
+  volume?: number;
+}
+
 export type ToolParams =
   | BinarizationToolParams
   | BorderToolParams
@@ -97,6 +128,9 @@ export type ToolParams =
   | SpeedToolParams
   | ExpandAiParams
   | ExtractFramesParams
+  | ConvertToolParams
+  | ConcatToolParams
+  | AudioToolParams
   | object;
 
 export type ToolNames =
@@ -121,4 +155,7 @@ export type ToolNames =
   | "speed"
   | "subtitles"
   | "extract_frames"
+  | "convert"
+  | "concat"
+  | "audio"
   | "project";

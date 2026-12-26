@@ -143,8 +143,12 @@ services:
       # Per-profile video limits
       VIDEO_FREE_MAX_DURATION_S: 60
       VIDEO_FREE_MAX_SIZE_MB: 100
+      VIDEO_FREE_MAX_CONCAT_CLIPS: 10
+      VIDEO_FREE_MAX_AUDIO_SIZE_MB: 25
       VIDEO_PREMIUM_MAX_DURATION_S: 600
       VIDEO_PREMIUM_MAX_SIZE_MB: 1024
+      VIDEO_PREMIUM_MAX_CONCAT_CLIPS: 50
+      VIDEO_PREMIUM_MAX_AUDIO_SIZE_MB: 100
     networks:
       - elk
     volumes:
@@ -260,6 +264,7 @@ services:
     restart: on-failure
     environment:
       VIDEO_PREVIEW_SECONDS: 3
+      VIDEO_MAX_CONCAT_CLIPS: 50
       WHISPER_MODEL: small
       WHISPER_CACHE_DIR: /models/whisper
       WHISPER_CPU_THREADS: 2

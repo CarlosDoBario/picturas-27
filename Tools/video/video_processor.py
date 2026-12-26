@@ -150,18 +150,61 @@ def atempo_chain(factor: float) -> str:
     return ",".join(f"atempo={s:.6f}" for s in stages)
 
 
+def is_terminal_tool(tool: dict) -> bool:
+    proc = tool.get("procedure")
+    if proc in {"extract_frames", "convert"}:
+        return True
+    if proc == "audio" and (tool.get("params") or {}).get("mode") == "extract":
+        return True
+    return False
+
+
 def validate_tools(tools: list) -> None:
-    extractors = [i for i, tool in enumerate(tools) if tool.get("procedure") == "extract_frames"]
-    if extractors:
+    terminals = [i for i, tool in enumerate(tools) if is_terminal_tool(tool)]
+    if terminals:
         from frame_extraction import InvalidExtraction, validate_params
-        if extractors != [len(tools) - 1]:
-            raise InvalidExtraction("Frame extraction must appear once, at the end of the pipeline")
-        validate_params(tools[-1].get("params", {}))
-    for tool in tools:
-        if tool.get("procedure") not in SUPPORTED | {"subtitles", "extract_frames"}:
+        from convert import InvalidConvert, validate_convert_params
+        from audio import InvalidAudio, validate_audio_params
+
+        if len(terminals) > 1:
+            if all(tools[i].get("procedure") == "extract_frames" for i in terminals):
+                raise InvalidExtraction("Frame extraction must appear once, at the end of the pipeline")
+            if all(tools[i].get("procedure") == "convert" for i in terminals):
+                raise InvalidConvert("Format conversion must appear once, at the end of the pipeline")
+            if all(tools[i].get("procedure") == "audio" for i in terminals):
+                raise InvalidAudio("Audio extraction must appear once, at the end of the pipeline")
             raise UnsupportedEffect(
-                f"Effect '{tool.get('procedure')}' is not available for video"
+                "Only one terminal operation (extract_frames, convert, or audio extract) is allowed"
             )
+        if terminals[0] != len(tools) - 1:
+            term_name = tools[terminals[0]].get("procedure")
+            if term_name == "extract_frames":
+                raise InvalidExtraction("Frame extraction must appear once, at the end of the pipeline")
+            if term_name == "convert":
+                raise InvalidConvert("Format conversion must appear once, at the end of the pipeline")
+            raise InvalidAudio("Audio extraction must appear once, at the end of the pipeline")
+
+        term = tools[-1]
+        if term.get("procedure") == "extract_frames":
+            validate_params(term.get("params", {}))
+        elif term.get("procedure") == "convert":
+            validate_convert_params(term.get("params", {}))
+        elif term.get("procedure") == "audio":
+            validate_audio_params(term.get("params", {}))
+
+    allowed = SUPPORTED | {"subtitles", "extract_frames", "convert", "audio"}
+    for tool in tools:
+        proc = tool.get("procedure")
+        if proc not in allowed:
+            raise UnsupportedEffect(
+                f"Effect '{proc}' is not available for video"
+            )
+        if proc == "audio":
+            from audio import validate_audio_params
+            validate_audio_params(tool.get("params", {}))
+        if proc == "convert":
+            from convert import validate_convert_params
+            validate_convert_params(tool.get("params", {}))
 
 
 def _process_video(input_path: str, output_path: str, tools: list,
@@ -285,47 +328,95 @@ def _read(f) -> str:
 
 def process_video(input_path: str, output_path: str, tools: list,
                   progress_cb=None, preview: bool = False) -> dict:
-    """Run caption stages in order, keeping the existing fast path for other tools.
+    """Run ordered video stages, keeping fast paths for single operations.
 
-    Captioning is a video-to-video effect. Effects after it act on the captioned
-    frames too. Work stays temporary until the entire pipeline succeeds.
+    Stage-breaking operations (subtitles, audio remove/replace) and terminal
+    operations (extract_frames, convert, audio extract) run in order. Contiguous
+    ordinary frame/trim/speed effects share one decode/encode pass. Work stays
+    temporary until the entire pipeline succeeds.
     """
     validate_tools(tools)
-    if tools and tools[-1].get("procedure") == "extract_frames":
-        from frame_extraction import extract_frames
-        if len(tools) == 1:
-            # With no preceding edits, seek directly in the original. Extracting
-            # a few stills must not transcode an entire long video or add a lossy
-            # generation before a PNG export. Use video duration when available
-            # so a longer audio stream does not create out-of-range sample times.
-            return extract_frames(input_path, output_path,
-                                  probe(input_path, prefer_video_duration=True),
-                                  tools[-1].get("params", {}),
-                                  progress_cb or (lambda _: None), preview=preview)
+    cb = progress_cb or (lambda _: None)
+
+    # Terminal operations (must be last in the pipeline).
+    if tools and is_terminal_tool(tools[-1]):
+        terminal = tools[-1]
+        term_proc = terminal.get("procedure")
+        term_params = terminal.get("params") or {}
+        preceding = tools[:-1]
+
+        def run_terminal(src_path, src_info, is_only, prog):
+            if term_proc == "extract_frames":
+                from frame_extraction import extract_frames
+                return extract_frames(src_path, output_path, src_info, term_params, prog, preview=preview)
+            if term_proc == "convert":
+                from convert import convert_video
+                return convert_video(
+                    src_path, output_path, src_info, term_params, prog,
+                    is_only_step=is_only, preview=preview, preview_seconds=PREVIEW_SECONDS,
+                )
+            from audio import extract_audio
+            return extract_audio(
+                src_path, output_path, src_info, term_params, prog,
+                preview=preview, preview_seconds=PREVIEW_SECONDS,
+            )
+
+        if not preceding:
+            return run_terminal(
+                input_path,
+                probe(input_path, prefer_video_duration=(term_proc == "extract_frames")),
+                is_only=True,
+                prog=cb,
+            )
+
         target = Path(output_path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="frame-source-", dir=target.parent) as work:
+        with tempfile.TemporaryDirectory(prefix="terminal-source-", dir=target.parent) as work:
             edited = str(Path(work) / "edited.mp4")
-            # Sampling spans the complete edited timeline, including in preview.
-            info = process_video(input_path, edited, tools[:-1],
-                                 lambda pct: progress_cb(int(pct * 0.7)) if progress_cb else None,
-                                 preview=False)
-            return extract_frames(edited, output_path, info, tools[-1].get("params", {}),
-                                  lambda pct: progress_cb(70 + int(pct * 0.3)) if progress_cb else None,
-                                  preview=preview)
-    if not any(t.get("procedure") == "subtitles" for t in tools):
+            # Extraction samples the full edited timeline; convert/audio extract preview can stay short.
+            edited_preview = preview and term_proc != "extract_frames"
+            info = process_video(
+                input_path, edited, preceding,
+                lambda pct: cb(int(pct * 0.75)),
+                preview=edited_preview,
+            )
+            return run_terminal(
+                edited, info, is_only=False,
+                prog=lambda pct: cb(75 + int(pct * 0.25)),
+            )
+
+    # Single-step fast paths for audio remove/replace (enables H.264 stream copy).
+    if len(tools) == 1 and tools[0].get("procedure") == "audio":
+        from audio import remove_audio, replace_audio
+        params = tools[0].get("params") or {}
+        info = probe(input_path)
+        if params.get("mode") == "remove":
+            return remove_audio(
+                input_path, output_path, info, cb,
+                is_only_step=True, preview=preview, preview_seconds=PREVIEW_SECONDS,
+            )
+        if params.get("mode") == "replace":
+            return replace_audio(
+                input_path, output_path, info, params, cb,
+                is_only_step=True, preview=preview, preview_seconds=PREVIEW_SECONDS,
+            )
+
+    # Fast path: only ordinary frame/trim/speed effects (single decode/encode pass).
+    if not any(t.get("procedure") in {"subtitles", "audio"} for t in tools):
         return _process_video(input_path, output_path, tools, progress_cb, preview)
 
     from subtitles import caption_video
+    from audio import remove_audio, replace_audio
 
     stages, pending = [], []
     for tool in tools:
-        if tool.get("procedure") == "subtitles":
-            # Normalize the first input to MP4/H.264 even when captioning is a no-op.
+        proc = tool.get("procedure")
+        if proc in {"subtitles", "audio"}:
+            # Normalize the first input to MP4/H.264 before captions/audio stages.
             if pending or not stages:
                 stages.append(pending)
                 pending = []
-            stages.append(None)
+            stages.append(tool)
         else:
             pending.append(tool)
     if pending:
@@ -335,35 +426,116 @@ def process_video(input_path: str, output_path: str, tools: list,
     # input before a later trim/speed would discard needed frames or produce the
     # wrong preview length. Keep preceding stages complete until the final
     # temporal stage; ordinary pipelines still limit input before recognition.
-    # This deliberately trades more recognition work for correct downstream cuts.
     preview_stage = max(
         (index for index, stage in enumerate(stages)
-         if stage is not None and any(
+         if isinstance(stage, list) and any(
              tool.get("procedure") in {"trim", "speed"} for tool in stage)),
         default=0,
     )
 
     target = Path(output_path).resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="captions-", dir=target.parent) as work:
+    with tempfile.TemporaryDirectory(prefix="stages-", dir=target.parent) as work:
         current = input_path
         for index, stage in enumerate(stages):
             next_path = str(Path(work) / f"stage-{index}.mp4")
 
-            def progress(percent):
-                if progress_cb:
-                    progress_cb(min(99, int((index + percent / 100) * 100 / len(stages))))
+            def progress(percent, _idx=index):
+                cb(min(99, int((_idx + percent / 100) * 100 / len(stages))))
 
             progress(0)
-            if stage is None:
+            if isinstance(stage, dict) and stage.get("procedure") == "subtitles":
                 caption_video(current, next_path, probe(current), progress)
+            elif isinstance(stage, dict) and stage.get("procedure") == "audio":
+                params = stage.get("params") or {}
+                cur_info = probe(current)
+                if params.get("mode") == "remove":
+                    remove_audio(
+                        current, next_path, cur_info, progress,
+                        is_only_step=False, preview=False,
+                    )
+                elif params.get("mode") == "replace":
+                    replace_audio(
+                        current, next_path, cur_info, params, progress,
+                        is_only_step=False, preview=False,
+                    )
             else:
                 _process_video(current, next_path, stage, progress,
                                preview=preview and index == preview_stage)
             current = next_path
         result = probe(current)
-        result["frames"] = round(result["duration"] * result["fps"])
+        result["frames"] = max(1, round(result["duration"] * result["fps"]))
+        result["output_type"] = "video"
+        result["output_path"] = str(target)
         os.replace(current, target)
-    if progress_cb:
-        progress_cb(100)
+    cb(100)
     return result
+
+
+def process_concat(concat_spec: dict, output_path: str,
+                   progress_cb=None, preview: bool = False) -> dict:
+    """Processes per-clip pipelines, concatenates them, and runs post-concat tools."""
+    from concat import InvalidConcat, MIN_CLIPS, concat_videos
+
+    if not isinstance(concat_spec, dict):
+        raise InvalidConcat("Concat specification must be an object")
+    inputs = concat_spec.get("inputs") or []
+    post_tools = concat_spec.get("postTools") or []
+    source_video_ids = concat_spec.get("sourceVideoIds") or []
+
+    if len(inputs) < MIN_CLIPS:
+        raise InvalidConcat(f"At least {MIN_CLIPS} videos are required to concatenate")
+    if post_tools:
+        validate_tools(post_tools)
+
+    cb = progress_cb or (lambda _: None)
+    target = Path(output_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    has_post = len(post_tools) > 0
+    has_extract = has_post and post_tools[-1].get("procedure") == "extract_frames"
+
+    with tempfile.TemporaryDirectory(prefix="concat-work-", dir=target.parent) as work:
+        clip_paths = []
+        clip_infos = []
+        total_inputs = len(inputs)
+        for idx, item in enumerate(inputs):
+            src_uri = item.get("inputImageURI")
+            if not src_uri or not os.path.isfile(src_uri):
+                raise InvalidVideo(f"Input clip {idx + 1} not found")
+            clip_tools = item.get("tools") or []
+            base_pct = int(idx * 50 / total_inputs)
+            next_pct = int((idx + 1) * 50 / total_inputs)
+            if clip_tools:
+                clip_out = str(Path(work) / f"clip-{idx}.mp4")
+                info = process_video(
+                    src_uri, clip_out, clip_tools,
+                    progress_cb=lambda p, b=base_pct, n=next_pct: cb(b + int(p * (n - b) / 100)),
+                    preview=False,
+                )
+                clip_paths.append(clip_out)
+                clip_infos.append(info)
+            else:
+                clip_paths.append(src_uri)
+                clip_infos.append(probe(src_uri))
+                cb(next_pct)
+
+        joined_path = str(Path(work) / "joined.mp4") if has_post else str(target)
+        join_end = 75 if has_post else 100
+        join_result = concat_videos(
+            clip_paths, clip_infos, joined_path,
+            progress_cb=lambda p: cb(50 + int(p * (join_end - 50) / 100)),
+            preview=preview and not has_post,
+            preview_seconds=PREVIEW_SECONDS,
+        )
+
+        if has_post:
+            final_result = process_video(
+                joined_path, str(target), post_tools,
+                progress_cb=lambda p: cb(75 + int(p * 25 / 100)),
+                preview=preview,
+            )
+            final_result["source_video_ids"] = source_video_ids
+            return final_result
+
+        join_result["source_video_ids"] = source_video_ids
+        return join_result

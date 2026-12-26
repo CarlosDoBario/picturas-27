@@ -499,6 +499,83 @@ router.post(
 );
 
 /**
+ * Upload a replacement audio track to a project
+ * @file Audio file (.mp3, .wav, .m4a, .aac, .ogg, .flac)
+ */
+router.post(
+  "/:user/:project/audio",
+  upload.single("audio"),
+  auth.checkToken,
+  function (req, res, next) {
+    if (!req.file) {
+      return res.status(400).jsonp("No audio file found");
+    }
+    const ownerId = req.query.owner || req.params.user;
+    const callerId = req.authUserId || req.params.user;
+
+    const data = new FormData();
+    data.append("audio", req.file.buffer, {
+      filename: req.file.originalname,
+      contentType: req.file.mimetype,
+    });
+
+    axios
+      .post(projectsURL + `${ownerId}/${req.params.project}/audio`, data, {
+        headers: {
+          ...data.getHeaders(),
+          Authorization: req.headers["authorization"],
+          "X-Project-Version": req.headers["x-project-version"],
+          "X-Caller-Id": callerId,
+        },
+        httpsAgent,
+        params: req.query.share ? { share: req.query.share } : undefined,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+      })
+      .then((resp) => {
+        if (resp.headers?.["x-project-version"]) {
+          res.set("X-Project-Version", resp.headers["x-project-version"]);
+        }
+        return res.status(201).jsonp(resp.data);
+      })
+      .catch((err) => forwardAxiosError(res, err, "Error uploading audio track"));
+  }
+);
+
+/**
+ * Delete an uploaded audio track from a project
+ */
+router.delete(
+  "/:user/:project/audio/:audioId",
+  auth.checkToken,
+  function (req, res, next) {
+    const ownerId = req.query.owner || req.params.user;
+    const callerId = req.authUserId || req.params.user;
+
+    axios
+      .delete(
+        projectsURL + `${ownerId}/${req.params.project}/audio/${req.params.audioId}`,
+        {
+          httpsAgent,
+          params: req.query.share ? { share: req.query.share } : undefined,
+          headers: {
+            Authorization: req.headers["authorization"],
+            "X-Project-Version": req.headers["x-project-version"],
+            "X-Caller-Id": callerId,
+          },
+        }
+      )
+      .then((resp) => {
+        if (resp.headers?.["x-project-version"]) {
+          res.set("X-Project-Version", resp.headers["x-project-version"]);
+        }
+        return res.sendStatus(204);
+      })
+      .catch((err) => forwardAxiosError(res, err, "Error deleting audio track"));
+  }
+);
+
+/**
  * Add tool to project
  * @body { "procedure": String, "params": Object }
  * @returns Post answer structure in case of success

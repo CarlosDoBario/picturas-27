@@ -19,8 +19,18 @@ import pytz
 from pika.exchange_type import ExchangeType
 
 import utils.env as env
+from audio import InvalidAudio, NoAudioStream
+from concat import InvalidConcat
+from convert import InvalidConvert
 from effects import UnsupportedEffect
-from video_processor import InvalidSpeed, InvalidTrim, InvalidVideo, process_video
+from frame_extraction import InvalidExtraction
+from video_processor import (
+    InvalidSpeed,
+    InvalidTrim,
+    InvalidVideo,
+    process_concat,
+    process_video,
+)
 
 EXCHANGE = "picturas"
 VIDEO_QUEUE = "video_queue"
@@ -35,6 +45,11 @@ CODES = {
     "invalid_trim": 2003,
     "invalid_video": 2004,
     "invalid_speed": 2005,
+    "invalid_convert": 2006,
+    "invalid_concat": 2007,
+    "invalid_audio": 2008,
+    "no_audio_stream": 2009,
+    "invalid_extraction": 2010,
 }
 
 
@@ -78,6 +93,12 @@ class VideoWorker:
                   "imageURI": video_info.get("output_path", output_uri)}
         if output["type"] == "frames":
             output["frames"] = video_info["frames"]
+        if video_info.get("source_video_ids"):
+            output["sourceVideoIds"] = video_info["source_video_ids"]
+        if video_info.get("target_format"):
+            output["format"] = video_info["target_format"]
+        if video_info.get("audio_format"):
+            output["format"] = video_info["audio_format"]
         self._publish(PROJECT_QUEUE, {
             "messageId": f"video-{uuid.uuid4()}",
             "correlationId": msg_id,
@@ -140,7 +161,8 @@ class VideoWorker:
             ch.basic_ack(delivery_tag=method.delivery_tag)
             return
 
-        print(f"[video] msg={msg_id} preview={preview} tools={[t.get('procedure') for t in tools]}",
+        print(f"[video] msg={msg_id} preview={preview} concat={bool(params.get('concat'))} "
+              f"tools={[t.get('procedure') for t in tools]}",
               flush=True)
 
         if info.get("procedure") != "video":
@@ -148,12 +170,20 @@ class VideoWorker:
                               "The procedure received does not fit into this tool", input_uri)
         else:
             try:
-                result = process_video(
-                    input_uri, output_uri, tools, preview=preview,
-                    progress_cb=lambda pct: self._progress(progress, preview, pct),
-                )
+                progress_cb = lambda pct: self._progress(progress, preview, pct)
+                if params.get("concat"):
+                    result = process_concat(
+                        params["concat"], output_uri, preview=preview,
+                        progress_cb=progress_cb,
+                    )
+                else:
+                    result = process_video(
+                        input_uri, output_uri, tools, preview=preview,
+                        progress_cb=progress_cb,
+                    )
                 self._reply_success(msg_id, started, output_uri, result)
-                print(f"[video] msg={msg_id} ok frames={result['frames']} "
+                print(f"[video] msg={msg_id} ok type={result.get('output_type', 'video')} "
+                      f"frames={result.get('frames')} "
                       f"t={(now() - started).total_seconds():.1f}s", flush=True)
             except UnsupportedEffect as e:
                 self._reply_error(msg_id, started, CODES["unsupported_effect"], str(e), input_uri)
@@ -161,6 +191,16 @@ class VideoWorker:
                 self._reply_error(msg_id, started, CODES["invalid_trim"], str(e), input_uri)
             except InvalidSpeed as e:
                 self._reply_error(msg_id, started, CODES["invalid_speed"], str(e), input_uri)
+            except InvalidConvert as e:
+                self._reply_error(msg_id, started, CODES["invalid_convert"], str(e), input_uri)
+            except InvalidConcat as e:
+                self._reply_error(msg_id, started, CODES["invalid_concat"], str(e), input_uri)
+            except NoAudioStream as e:
+                self._reply_error(msg_id, started, CODES["no_audio_stream"], str(e), input_uri)
+            except InvalidAudio as e:
+                self._reply_error(msg_id, started, CODES["invalid_audio"], str(e), input_uri)
+            except InvalidExtraction as e:
+                self._reply_error(msg_id, started, CODES["invalid_extraction"], str(e), input_uri)
             except InvalidVideo as e:
                 self._reply_error(msg_id, started, CODES["invalid_video"], str(e), input_uri)
             except Exception as e:  # noqa: BLE001 - any other failure is reported

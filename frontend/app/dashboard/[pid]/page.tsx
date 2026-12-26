@@ -106,23 +106,71 @@ export default function Project({
   // se um processamento envolve ferramentas de IA ou não
   const processIsAiRef = useRef<boolean>(false);
 
-  // Each image goes through each image tool (trim is video-only);
-  // each video is processed in one go by the video worker (a single step).
+  // Each image goes through each image tool (video-only tools are skipped);
+  // each video is processed in one go by the video worker (a single job).
+  // When `concat` is in the pipeline, all videos become ONE atomic job.
+  const VIDEO_ONLY_PROCS = [
+    "trim",
+    "speed",
+    "subtitles",
+    "extract_frames",
+    "convert",
+    "concat",
+    "audio",
+  ];
   const projectImgs = project.data?.imgs ?? [];
   const projectVideos = projectImgs.filter((i) => isVideo(i));
-  const imageToolCount = (project.data?.tools ?? []).filter(
-    (t) => !["trim", "speed", "subtitles", "extract_frames"].includes(t.procedure),
+  const projectTools = project.data?.tools ?? [];
+  const concatTool = projectTools.find((t) => t.procedure === "concat");
+  const hasConcat = !!concatTool;
+  const imageToolCount = projectTools.filter(
+    (t) => !VIDEO_ONLY_PROCS.includes(t.procedure),
   ).length;
+  const videoJobCount = hasConcat ? 1 : projectVideos.length;
   const totalProcessingSteps =
-    imageToolCount * (projectImgs.length - projectVideos.length) + projectVideos.length;
+    imageToolCount * (projectImgs.length - projectVideos.length) + videoJobCount;
   const hasVideos = projectVideos.length > 0;
 
+  // Estimate daily quota operations for this Apply (mirrors backend videoOps).
+  const concatIds: string[] = hasConcat && Array.isArray((concatTool?.params as any)?.videoIds)
+    ? (concatTool!.params as any).videoIds.map(String)
+    : [];
+  const estimatedVideoOps = hasConcat
+    ? (() => {
+        const sorted = [...projectTools].sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+        const idx = sorted.findIndex((t) => t.procedure === "concat");
+        const pre = sorted.slice(0, idx);
+        const post = sorted.slice(idx + 1);
+        const preOps = concatIds.reduce(
+          (acc, id) =>
+            acc +
+            pre.filter((t) => {
+              if (!["trim", "speed"].includes(t.procedure)) return true;
+              const target = (t.params as any)?.imgId;
+              return !target || String(target) === id;
+            }).length,
+          0,
+        );
+        return preOps + 1 + post.length;
+      })()
+    : projectVideos.reduce(
+        (acc, v) =>
+          acc +
+          projectTools.filter((t) => {
+            if (!["trim", "speed"].includes(t.procedure)) return true;
+            const target = (t.params as any)?.imgId;
+            return !target || String(target) === String(v._id);
+          }).length,
+        0,
+      );
+
   // A single progress bar that combines the image steps with the real
-  // progress of each video (a video only counts as one step when it finishes)
-  const videosDone = projectVideos.filter((v) => (videoProgress[v._id] ?? 0) >= 100).length;
+  // progress of each video (or the single concat job)
+  const trackedVideoIds = hasConcat && concatIds.length > 0 ? [concatIds[0]] : projectVideos.map((v) => v._id);
+  const videosDone = trackedVideoIds.filter((id) => (videoProgress[id] ?? 0) >= 100).length;
   const imageStepsDone = Math.max(0, processingSteps - 1 - videosDone);
-  const videoFraction = projectVideos.reduce(
-    (acc, v) => acc + (videoProgress[v._id] ?? 0) / 100,
+  const videoFraction = trackedVideoIds.reduce(
+    (acc, id) => acc + (videoProgress[id] ?? 0) / 100,
     0,
   );
   const displayedProgress = !hasVideos
@@ -418,6 +466,10 @@ useEffect(() => {
     setProcessingProgress(0);
     setProcessingSteps(1);
     setVideoProgress({});
+    updateSession.mutate({
+      userId: session.user._id,
+      token: session.token,
+    });
     toast({
       title: "Falha no processamento",
       description:
@@ -751,6 +803,11 @@ const handleCancel = () => {
                     }}
                   >
                     <Play /> Apply
+                    {session.user.type === "free" && hasVideos && estimatedVideoOps > 0 && (
+                      <span className="ml-1 rounded bg-primary-foreground/20 px-1.5 py-0.5 text-[10px]">
+                        {estimatedVideoOps} {estimatedVideoOps === 1 ? "op" : "ops"}
+                      </span>
+                    )}
                   </Button>
 
           {canEdit && (

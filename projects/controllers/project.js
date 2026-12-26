@@ -94,7 +94,17 @@ module.exports.updateRaw = async (user_id, project_id, update) => {
 module.exports.commitRunIfActive = async (user_id, project_id, token, tools) => {
   return Project.findOneAndUpdate(
     { user_id, _id: project_id, activeToken: token },
-    { $set: { committedToken: token, resultsToken: token, committedTools: tools } },
+    { $set: { committedToken: token, resultsToken: token, committedTools: tools, pendingAdvancedOps: 0 } },
     { new: true }
   ).exec();
+};
+
+// Atomically claim and clear pending operations to refund once per run on failure.
+module.exports.claimPendingOps = async (user_id, project_id, token) => {
+  const prev = await Project.findOneAndUpdate(
+    { user_id, _id: project_id, activeToken: token, pendingAdvancedOps: { $gt: 0 } },
+    { $set: { pendingAdvancedOps: 0 } },
+    { new: false }
+  ).exec();
+  return prev ? (prev.pendingAdvancedOps || 0) : 0;
 };

@@ -7,7 +7,11 @@ async function uploadImage(userId, projectId, file, stage) {
 
   // imageKey is what callers store and send back (<projectId>/<stage>/<file>);
   // the user prefix is added only for the object's key in the shared bucket.
-  const fileName = `${uuidv4()}.${file.mimetype.split("/")[1]}`;
+  const mimeExt =
+    file.mimetype && file.mimetype.includes("/")
+      ? file.mimetype.split("/")[1].replace(/[^a-zA-Z0-9.-]/g, "")
+      : "bin";
+  const fileName = `${uuidv4()}.${mimeExt || "bin"}`;
   const imageKey = `${projectId}/${stage}/${fileName}`;
   const params = {
     Bucket: BUCKET,
